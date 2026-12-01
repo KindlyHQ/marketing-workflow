@@ -112,6 +112,8 @@ def fetch_all_epos_data(service_role_key: str, days_back: int = 90) -> List[Dict
 # ======================
 
 def calculate_attributes(epos_data: List[Dict]) -> Dict[str, Dict[str, Any]]:
+    if epos_data:
+        logger.info(f"Sample record fields: {list(epos_data[0].keys())}")
     """
     Calculate email personalization attributes from EPOS data.
 
