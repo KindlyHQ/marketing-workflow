@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 # ======================
 
 # Supabase
-SUPABASE_URL = os.getenv("SUPABASE_URL", "https://lsojornqhwwgbheulwhw.supabase.co")
+SUPABASE_URL = os.getenv("SUPABASE_URL", "https://auzygauiqkcueetajysq.supabase.co")
 SUPABASE_ANON_KEY = os.getenv("SUPABASE_ANON_KEY")
 SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
 
