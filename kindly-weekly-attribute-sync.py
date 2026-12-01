@@ -355,6 +355,11 @@ def main():
     """
     logger.info("Starting weekly email attribute sync")
 
+    # Debug: Show what we received
+    logger.info(f"SUPABASE_URL: {SUPABASE_URL}")
+    logger.info(f"SUPABASE_SERVICE_ROLE_KEY (first 20 chars): {SUPABASE_SERVICE_ROLE_KEY[:20] if SUPABASE_SERVICE_ROLE_KEY else 'NOT SET'}")
+    logger.info(f"BREVO_API_KEY (first 20 chars): {BREVO_API_KEY[:20] if BREVO_API_KEY else 'NOT SET'}")
+
     # Check environment variables
     if not all([SUPABASE_SERVICE_ROLE_KEY, BREVO_API_KEY]):
         logger.error("Missing required environment variables")
