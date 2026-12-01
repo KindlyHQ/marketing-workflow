@@ -112,8 +112,6 @@ def fetch_all_epos_data(service_role_key: str, days_back: int = 90) -> List[Dict
 # ======================
 
 def calculate_attributes(epos_data: List[Dict]) -> Dict[str, Dict[str, Any]]:
-    if epos_data:
-        logger.info(f"Sample record fields: {list(epos_data[0].keys())}")
     """
     Calculate email personalization attributes from EPOS data.
 
@@ -147,16 +145,16 @@ def calculate_attributes(epos_data: List[Dict]) -> Dict[str, Dict[str, Any]]:
     customer_transactions = defaultdict(list)
 
     for record in epos_data:
-        customer_id = record.get("customer_id") or record.get("CustomerID")
+        customer_id = record.get("CustID")
         if not customer_id:
             continue
 
         try:
             # Parse transaction date
-            tx_date = datetime.fromisoformat(record.get("datetime") or record.get("TransactionDate"))
-            amount = float(record.get("total_sales") or record.get("TotalSales") or 0)
-            product = record.get("product") or record.get("Product") or ""
-            category = record.get("category") or record.get("Category") or ""
+            tx_date = datetime.fromisoformat(record.get("DateTime"))
+            amount = float(record.get("TotalSales") or 0)
+            product = record.get("Product") or ""
+            category = record.get("Category") or ""
 
             customer_transactions[customer_id].append({
                 "date": tx_date,
