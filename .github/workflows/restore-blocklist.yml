@@ -1,0 +1,40 @@
+name: Restore email blocklist (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "Tick to make the changes. Leave unticked for a dry run."
+        type: boolean
+        default: false
+
+jobs:
+  restore:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v4
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Run restore
+        env:
+          BREVO_API_KEY: ${{ secrets.BREVO_API_KEY }}
+        run: |
+          if [ "${{ inputs.apply }}" = "true" ]; then
+            python restore_email_blocklist.py --apply
+          else
+            python restore_email_blocklist.py
+          fi
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: restore-report
+          path: restore_report.csv
+          retention-days: 7
