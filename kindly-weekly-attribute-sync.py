@@ -1,20 +1,17 @@
 #!/usr/bin/env python3
 """
-Weekly Email Attribute Sync for Kindly (v2.3)
-EPOS -> calculate metrics -> Supabase (original fields only) -> Brevo (metrics + display lines)
+Weekly Email Attribute Sync for Kindly (v2.4)
+Supabase epos_sales_staging -> calculate metrics -> Supabase (original fields) -> Brevo (by email)
 Run every Sunday.
 
-v2.1: company-wide plastic figure read live from the Google Sheet (Dashboard!B2) at run time.
-v2.2: EPOS fetched in 90-day slices per store (400-day window kept).
-v2.3: Brevo matched by EMAIL (identifierType=email_id), not by EPOS customer ID.
-      Customers with no email are skipped and counted.
-      Customers not in Brevo (404) are skipped and counted, never created.
-      Brevo updates run in parallel (small pool) with retry on 429 / 5xx.
-      Any unexpected Brevo failure makes the run exit non-zero and log an error.
-      Supabase upsert sends Prefer: resolution=merge-duplicates.
+v2.4: sales read from epos_sales_staging (already loaded, both stores) instead of
+      fetching EPOS every run. No EPOS call, no EPOS parsing.
+v2.3: Brevo matched by EMAIL (identifierType=email_id); no-email and not-in-Brevo
+      customers skipped and counted; parallel Brevo writes with retry; failures exit red.
 """
 
 import os
+import re
 import time
 import logging
 from collections import defaultdict, Counter
@@ -22,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from typing import List, Dict, Any, Optional, Tuple
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 import requests
 from google.oauth2 import service_account
@@ -37,28 +35,22 @@ logger = logging.getLogger(__name__)
 AUTOMATION_PROJECT_ID = "auzygauiqkcueetajysq"
 SUPABASE_URL = os.getenv("SUPABASE_URL", f"https://{AUTOMATION_PROJECT_ID}.supabase.co")
 SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
-EPOS_DAILY_SALES_URL = f"https://{AUTOMATION_PROJECT_ID}.supabase.co/functions/v1/epos-daily-sales"
 
 BREVO_API_KEY = os.getenv("BREVO_API_KEY")
 BREVO_API_URL = "https://api.brevo.com/v3"
-BREVO_WORKERS = 5          # parallel Brevo updates
-BREVO_MAX_RETRIES = 3      # retries on 429 / 5xx
+BREVO_WORKERS = 5
+BREVO_MAX_RETRIES = 3
 
 # Live company-wide plastic figure (Kindly TV Display Master, Dashboard tab, cell B2)
 PLASTIC_SHEET_ID = "1tx9ZHbIi5koE_sCauoxaqguhFeKebaEgsFUK-uTwpVA"
 PLASTIC_SHEET_RANGE = "Dashboard!B2"
 GOOGLE_SERVICE_ACCOUNT_FILE = os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE", "service-account.json")
 
-LOCATIONS = {
-    "York Place": "50898",
-    "Dyke Road": "26537",
-}
-
-# Data window. Annual metrics need 365 days; tenure needs the first purchase.
+# Sales window read from staging. Staging starts 28 Nov 2025, so tenure is capped by that.
 DAYS_BACK = 400
+STAGING_PAGE = 1000
 
-# Each EPOS request covers at most this many days.
-CHUNK_DAYS = 90
+LONDON = ZoneInfo("Europe/London")
 
 # ASSUMPTION: loyalty tier thresholds on annual spend (GBP). Confirm before go-live.
 TIER_GOLD = 300.0
@@ -74,7 +66,6 @@ SUPABASE_FIELDS = [
     "refill_pct", "trend", "calculated_at",
 ]
 
-# Original metric fields pushed to Brevo
 BREVO_METRIC_MAPPING = {
     "weekly_visits": "WEEKLY_VISITS",
     "annual_visits": "ANNUAL_VISITS",
@@ -94,7 +85,6 @@ BREVO_METRIC_MAPPING = {
 # ======================
 
 def get_company_plastic_units() -> int:
-    """Read the live company-wide plastic figure from the Google Sheet at run time."""
     creds = service_account.Credentials.from_service_account_file(
         GOOGLE_SERVICE_ACCOUNT_FILE,
         scopes=["https://www.googleapis.com/auth/spreadsheets.readonly"],
@@ -109,90 +99,64 @@ def get_company_plastic_units() -> int:
     return int(round(float(raw)))
 
 # ======================
-# 1. FETCH EPOS DATA
+# 1. READ SALES FROM STAGING
 # ======================
 
-def fetch_epos_bookkeeping_data(location_id: str, from_date: str, to_date: str, service_role_key: str) -> List[Dict]:
-    params = {
-        "report": "Reports/BookkeepingReport",
-        "location": location_id,
-        "from": from_date,
-        "to": to_date,
-    }
+def _parse_sold_at(value: str) -> datetime:
+    """Supabase returns e.g. 2026-12-05T18:58:25.553+00:00 (or +00). Return naive London time."""
+    s = value
+    if re.search(r"[+-]\d{2}$", s):
+        s += ":00"
+    dt = datetime.fromisoformat(s)
+    return dt.astimezone(LONDON).replace(tzinfo=None)
+
+
+def fetch_staging_sales(since: datetime) -> Dict[str, List[Dict]]:
+    """Read sales from epos_sales_staging since the given date, grouped by customer_id."""
     headers = {
-        "Authorization": f"Bearer {service_role_key}",
-        "Content-Type": "application/json",
+        "apikey": SUPABASE_SERVICE_ROLE_KEY,
+        "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
     }
-    try:
-        logger.info(f"Fetching EPOS data for location {location_id} from {from_date} to {to_date}")
-        response = requests.get(EPOS_DAILY_SALES_URL, params=params, headers=headers, timeout=60)
-        response.raise_for_status()
-        data = response.json()
-        logger.info(f"Fetched {len(data)} EPOS records")
-        return data
-    except Exception as e:
-        logger.error(f"Error fetching EPOS data: {str(e)}")
-        raise
-
-
-def fetch_epos_chunked(location_id: str, start: datetime, end: datetime, service_role_key: str) -> List[Dict]:
-    """Fetch one location in <=CHUNK_DAYS slices. A failed slice is logged and skipped."""
-    records: List[Dict] = []
-    cursor = start
-    while cursor <= end:
-        chunk_end = min(cursor + timedelta(days=CHUNK_DAYS - 1), end)
-        try:
-            records.extend(fetch_epos_bookkeeping_data(
-                location_id,
-                cursor.strftime("%Y-%m-%d"),
-                chunk_end.strftime("%Y-%m-%d"),
-                service_role_key,
-            ))
-        except Exception as e:
-            logger.error(f"Chunk {cursor:%Y-%m-%d}..{chunk_end:%Y-%m-%d} failed for {location_id}: {e}")
-        cursor = chunk_end + timedelta(days=1)
-    return records
-
-
-def fetch_all_epos_data(service_role_key: str, days_back: int = DAYS_BACK) -> List[Dict]:
-    end = datetime.now()
-    start = end - timedelta(days=days_back)
-    all_data: List[Dict] = []
-    for location_name, location_id in LOCATIONS.items():
-        records = fetch_epos_chunked(location_id, start, end, service_role_key)
-        if not records:
-            logger.warning(f"No EPOS data for {location_name}")
-        all_data.extend(records)
-    return all_data
+    since_utc = since.replace(tzinfo=LONDON).isoformat()
+    customer_txns: Dict[str, List[Dict]] = defaultdict(list)
+    offset = 0
+    rows_read = 0
+    while True:
+        response = requests.get(
+            f"{SUPABASE_URL}/rest/v1/epos_sales_staging",
+            params={
+                "select": "id,customer_id,sold_at,amount,product,category",
+                "customer_id": "not.is.null",
+                "sold_at": f"gte.{since_utc}",
+                "order": "id",
+                "limit": STAGING_PAGE,
+                "offset": offset,
+            },
+            headers=headers,
+            timeout=60,
+        )
+        if response.status_code != 200:
+            raise RuntimeError(f"Staging read failed: {response.status_code} {response.text[:200]}")
+        rows = response.json()
+        for row in rows:
+            try:
+                customer_txns[str(row["customer_id"])].append({
+                    "date": _parse_sold_at(row["sold_at"]),
+                    "amount": float(row["amount"] or 0),
+                    "product": row.get("product") or "",
+                    "category": row.get("category") or "",
+                })
+            except Exception as e:
+                logger.error(f"Could not read staging row {row.get('id')}: {e}")
+        rows_read += len(rows)
+        if len(rows) < STAGING_PAGE:
+            break
+        offset += STAGING_PAGE
+    logger.info(f"Read {rows_read} sales rows from staging for {len(customer_txns)} customers")
+    return customer_txns
 
 # ======================
-# 2. PARSE TRANSACTIONS
-# ======================
-
-def parse_transactions(epos_data: List[Dict]) -> Dict[str, List[Dict]]:
-    """Group raw EPOS records by customer. Skips records that cannot be read."""
-    customer_transactions = defaultdict(list)
-    for record in epos_data:
-        customer_id = record.get("customer_id") or record.get("CustomerID")
-        if not customer_id:
-            continue
-        try:
-            tx_date = datetime.fromisoformat(record.get("datetime") or record.get("TransactionDate"))
-            amount = float(record.get("total_sales") or record.get("TotalSales") or 0)
-            product = record.get("product") or record.get("Product") or ""
-            category = record.get("category") or record.get("Category") or ""
-            customer_transactions[str(customer_id)].append({
-                "date": tx_date,
-                "amount": amount,
-                "product": product,
-                "category": category,
-            })
-        except Exception as e:
-            logger.debug(f"Error parsing record: {str(e)}")
-    return customer_transactions
-
-# ======================
-# 3. CALCULATE METRICS
+# 2. CALCULATE METRICS
 # ======================
 
 def _is_refill(category: str) -> bool:
@@ -276,7 +240,7 @@ def calculate_metrics(txns: List[Dict], now: datetime) -> Dict[str, Any]:
     return m
 
 # ======================
-# 4. DISPLAY LINES (with fallbacks)
+# 3. DISPLAY LINES (with fallbacks)
 # ======================
 
 def _plural(n: int, word: str) -> str:
@@ -284,7 +248,6 @@ def _plural(n: int, word: str) -> str:
 
 
 def build_display_lines(m: Dict[str, Any], company_plastic: int) -> Dict[str, str]:
-    """Each line is a complete sentence, or the generic fallback. A line with nothing useful is ''."""
     lines: Dict[str, str] = {}
 
     tenure = m.get("tenure_months")
@@ -354,17 +317,13 @@ def build_display_lines(m: Dict[str, Any], company_plastic: int) -> Dict[str, st
     return lines
 
 # ======================
-# 5. EMAIL LOOKUP (customer_id -> email) FROM SUPABASE
+# 4. EMAIL LOOKUP (customer_id -> email) FROM SUPABASE
 # ======================
 
-def fetch_customer_emails(service_role_key: str) -> Dict[str, str]:
-    """
-    Reads epos_customer_contacts (customer_id, email_norm) in pages.
-    Only customers with an email are returned.
-    """
+def fetch_customer_emails() -> Dict[str, str]:
     headers = {
-        "apikey": service_role_key,
-        "Authorization": f"Bearer {service_role_key}",
+        "apikey": SUPABASE_SERVICE_ROLE_KEY,
+        "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
     }
     page = 1000
     offset = 0
@@ -395,7 +354,7 @@ def fetch_customer_emails(service_role_key: str) -> Dict[str, str]:
     return emails
 
 # ======================
-# 6. STORE IN SUPABASE
+# 5. STORE IN SUPABASE
 # ======================
 
 def upsert_attributes_to_supabase(metrics: Dict[str, Dict[str, Any]]) -> bool:
@@ -430,16 +389,10 @@ def upsert_attributes_to_supabase(metrics: Dict[str, Dict[str, Any]]) -> bool:
         return False
 
 # ======================
-# 7. PUSH TO BREVO (by email, parallel)
+# 6. PUSH TO BREVO (by email, parallel)
 # ======================
 
 def _brevo_update(email: str, attrs: Dict[str, Any]) -> Tuple[str, str]:
-    """
-    Returns (result, detail). result is one of:
-      "ok"           - updated (204)
-      "not_in_brevo" - no contact with this email (404); skipped, never created
-      "failed"       - anything else after retries
-    """
     headers = {"api-key": BREVO_API_KEY, "Content-Type": "application/json", "Accept": "application/json"}
     url = f"{BREVO_API_URL}/contacts/{quote(email, safe='@.+-_')}"
     last = ""
@@ -464,7 +417,7 @@ def _brevo_update(email: str, attrs: Dict[str, Any]) -> Tuple[str, str]:
         if r.status_code == 429 or r.status_code >= 500:
             time.sleep(2 ** attempt)
             continue
-        break  # other 4xx: retrying will not help
+        break
     return "failed", last
 
 
@@ -487,17 +440,15 @@ def push_attributes_to_brevo(metrics: Dict[str, Dict[str, Any]], emails: Dict[st
 
     updated = not_in_brevo = failed = 0
     with ThreadPoolExecutor(max_workers=BREVO_WORKERS) as pool:
-        for email, (result, detail) in zip(
-            [e for e, _ in jobs],
-            pool.map(lambda job: _brevo_update(job[0], job[1]), jobs),
-        ):
-            if result == "ok":
-                updated += 1
-            elif result == "not_in_brevo":
-                not_in_brevo += 1
-            else:
-                failed += 1
-                logger.error(f"Brevo update failed for {email}: {detail}")
+        results = list(pool.map(lambda job: _brevo_update(job[0], job[1]), jobs))
+    for (email, _), (result, detail) in zip(jobs, results):
+        if result == "ok":
+            updated += 1
+        elif result == "not_in_brevo":
+            not_in_brevo += 1
+        else:
+            failed += 1
+            logger.error(f"Brevo update failed for {email}: {detail}")
 
     logger.info(
         f"Brevo push complete: {updated} updated, {not_in_brevo} not in Brevo (skipped), "
@@ -506,41 +457,39 @@ def push_attributes_to_brevo(metrics: Dict[str, Dict[str, Any]], emails: Dict[st
     return updated, not_in_brevo, failed, no_email
 
 # ======================
-# 8. MAIN
+# 7. MAIN
 # ======================
 
 def main() -> bool:
-    logger.info("Starting weekly email attribute sync (v2.3)")
+    logger.info("Starting weekly email attribute sync (v2.4)")
 
     if not all([SUPABASE_SERVICE_ROLE_KEY, BREVO_API_KEY]):
         logger.error("Missing required environment variables (SUPABASE_SERVICE_ROLE_KEY, BREVO_API_KEY)")
         return False
 
     try:
-        logger.info("Step 1: Fetching EPOS BookKeeping data...")
-        epos_data = fetch_all_epos_data(SUPABASE_SERVICE_ROLE_KEY, days_back=DAYS_BACK)
-        if not epos_data:
-            logger.error("No EPOS data fetched")
+        now = datetime.now(LONDON).replace(tzinfo=None)
+
+        logger.info("Step 1: Reading sales from staging...")
+        customer_txns = fetch_staging_sales(since=now - timedelta(days=DAYS_BACK))
+        if not customer_txns:
+            logger.error("No sales read from staging")
             return False
 
-        logger.info("Step 2: Parsing transactions...")
-        customer_txns = parse_transactions(epos_data)
-
-        logger.info("Step 3: Calculating metrics...")
-        now = datetime.now()
+        logger.info("Step 2: Calculating metrics...")
         metrics = {cid: calculate_metrics(txns, now) for cid, txns in customer_txns.items() if txns}
         if not metrics:
             logger.error("No metrics calculated")
             return False
         logger.info(f"Calculated metrics for {len(metrics)} customers")
 
-        logger.info("Step 4: Storing attributes in Supabase...")
+        logger.info("Step 3: Storing attributes in Supabase...")
         if not upsert_attributes_to_supabase(metrics):
             logger.error("Failed to upsert to Supabase")
             return False
 
-        logger.info("Step 5: Loading customer emails...")
-        emails = fetch_customer_emails(SUPABASE_SERVICE_ROLE_KEY)
+        logger.info("Step 4: Loading customer emails...")
+        emails = fetch_customer_emails()
 
         try:
             company_plastic = get_company_plastic_units()
@@ -549,7 +498,7 @@ def main() -> bool:
             logger.error(f"Could not read plastic figure from sheet, stopping before Brevo push: {e}")
             return False
 
-        logger.info("Step 6: Pushing attributes and display lines to Brevo (by email)...")
+        logger.info("Step 5: Pushing attributes and display lines to Brevo (by email)...")
         updated, not_in_brevo, failed, no_email = push_attributes_to_brevo(metrics, emails, company_plastic)
 
         if failed > 0:
