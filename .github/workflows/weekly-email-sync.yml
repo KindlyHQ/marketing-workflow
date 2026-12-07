@@ -2,7 +2,8 @@ name: Weekly Email Attribute Sync
 
 on:
   workflow_dispatch:
-  # schedule: set to "0 21 * * 0" after the first clean manual run and the Supabase Brevo batch is off
+  schedule:
+    - cron: "0 21 * * 0"
 
 jobs:
   sync:
