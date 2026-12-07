@@ -245,6 +245,7 @@ def upsert_attributes_to_supabase(attributes: Dict[str, Dict[str, Any]]) -> bool
         "apikey": SUPABASE_SERVICE_ROLE_KEY,
         "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
         "Content-Type": "application/json",
+        "Prefer": "resolution=merge-duplicates",
     }
 
     # Prepare data for insert
