@@ -12,6 +12,8 @@ v2.3: Brevo matched by EMAIL (identifierType=email_id); no-email and not-in-Brev
 
 import os
 import re
+import csv
+import io
 import time
 import logging
 from collections import defaultdict, Counter
@@ -22,8 +24,6 @@ from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import requests
-from google.oauth2 import service_account
-from googleapiclient.discovery import build
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
@@ -41,10 +41,9 @@ BREVO_API_URL = "https://api.brevo.com/v3"
 BREVO_WORKERS = 5
 BREVO_MAX_RETRIES = 3
 
-# Live company-wide plastic figure (Kindly TV Display Master, Dashboard tab, cell B2)
-PLASTIC_SHEET_ID = "1tx9ZHbIi5koE_sCauoxaqguhFeKebaEgsFUK-uTwpVA"
-PLASTIC_SHEET_RANGE = "Dashboard!B2"
-GOOGLE_SERVICE_ACCOUNT_FILE = os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE", "service-account.json")
+# Live company-wide plastic figure: the published CSV of the Dashboard tab
+# (Kindly TV Display Master sheet, cell B2). Optional: if unset or unreadable, the line is left blank.
+PLASTIC_CSV_URL = os.getenv("PLASTIC_CSV_URL", "")
 
 # Sales window read from staging. Staging starts 28 Nov 2025, so tenure is capped by that.
 DAYS_BACK = 400
@@ -84,19 +83,23 @@ BREVO_METRIC_MAPPING = {
 # 0. LIVE COMPANY PLASTIC FIGURE
 # ======================
 
-def get_company_plastic_units() -> int:
-    creds = service_account.Credentials.from_service_account_file(
-        GOOGLE_SERVICE_ACCOUNT_FILE,
-        scopes=["https://www.googleapis.com/auth/spreadsheets.readonly"],
-    )
-    service = build("sheets", "v4", credentials=creds, cache_discovery=False)
-    result = service.spreadsheets().values().get(
-        spreadsheetId=PLASTIC_SHEET_ID,
-        range=PLASTIC_SHEET_RANGE,
-        valueRenderOption="UNFORMATTED_VALUE",
-    ).execute()
-    raw = result["values"][0][0]
-    return int(round(float(raw)))
+def get_company_plastic_units() -> Optional[int]:
+    """
+    Reads Dashboard!B2 from the published CSV. Returns None if not set or unreadable.
+    Row 2, column B of the CSV is the cell.
+    """
+    if not PLASTIC_CSV_URL:
+        logger.warning("PLASTIC_CSV_URL not set; COMPANY_PLASTIC_LINE will be blank")
+        return None
+    try:
+        response = requests.get(PLASTIC_CSV_URL, timeout=30)
+        response.raise_for_status()
+        rows = list(csv.reader(io.StringIO(response.text)))
+        raw = rows[1][1].replace(",", "").strip()
+        return int(round(float(raw)))
+    except Exception as e:
+        logger.warning(f"Could not read plastic figure, COMPANY_PLASTIC_LINE will be blank: {e}")
+        return None
 
 # ======================
 # 1. READ SALES FROM STAGING
@@ -491,12 +494,11 @@ def main() -> bool:
         logger.info("Step 4: Loading customer emails...")
         emails = fetch_customer_emails()
 
-        try:
-            company_plastic = get_company_plastic_units()
+        company_plastic = get_company_plastic_units()
+        if company_plastic is not None:
             logger.info(f"Live company plastic figure: {company_plastic:,}")
-        except Exception as e:
-            logger.error(f"Could not read plastic figure from sheet, stopping before Brevo push: {e}")
-            return False
+        else:
+            company_plastic = 0
 
         logger.info("Step 5: Pushing attributes and display lines to Brevo (by email)...")
         updated, not_in_brevo, failed, no_email = push_attributes_to_brevo(metrics, emails, company_plastic)
