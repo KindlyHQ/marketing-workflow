@@ -1,0 +1,33 @@
+name: Brevo single-contact test
+
+# Manual only. Runs brevo_single_contact_test.py against ONE contact.
+# Save this file in .github/workflows/ . The .py file goes in the same folder
+# as kindly-weekly-attribute-sync.py (not inside .github/workflows/).
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_email:
+        description: "Email of an existing Brevo contact"
+        required: true
+        type: string
+
+jobs:
+  single-contact-test:
+    runs-on: ubuntu-latest
+    env:
+      # Copy these lines exactly from the weekly sync workflow, so the same secrets are used.
+      BREVO_API_KEY: ${{ secrets.BREVO_API_KEY }}
+      TARGET_EMAIL: ${{ inputs.target_email }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install requests
+        run: pip install requests
+
+      - name: Run single-contact Brevo test
+        run: python brevo_single_contact_test.py
