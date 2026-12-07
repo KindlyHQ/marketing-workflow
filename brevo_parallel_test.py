@@ -69,8 +69,14 @@ def main():
         reads = {email: (status, value) for email, status, value in pool.map(read_contact, TEST_EMAILS)}
 
     failures = 0
+    skipped = 0
     for email, status, detail in writes:
         read_status, read_value = reads[email]
+        if status == 404:
+            # Not in Brevo: the sync skips these by design, so this is expected, not a failure
+            print(f"SKIP {email} | not in Brevo (404)")
+            skipped += 1
+            continue
         ok = status == 204 and read_status == 200 and read_value == MARKER
         if not ok:
             failures += 1
@@ -78,11 +84,11 @@ def main():
         if status != 204:
             print(f"     PUT detail: {detail}")
 
-    print(f"\n{len(TEST_EMAILS) - failures} of {len(TEST_EMAILS)} contacts OK")
+    print(f"\n{len(TEST_EMAILS) - failures - skipped} updated OK, {skipped} not in Brevo (skipped), {failures} failed")
     if failures:
         print("Test FAILED")
         return 1
-    print("Test passed. SPEND_LINE now holds the test marker on these 10 contacts; clear it before the real run.")
+    print("Test passed. SPEND_LINE now holds the test marker on the updated contacts; clear it before the real run.")
     return 0
 
 
