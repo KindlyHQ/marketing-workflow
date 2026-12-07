@@ -1,9 +1,8 @@
 name: Weekly Email Attribute Sync
 
 on:
-  schedule:
-    - cron: "0 10 * * 0"
   workflow_dispatch:
+  # schedule: set to "0 21 * * 0" after the first clean manual run and the Supabase Brevo batch is off
 
 jobs:
   sync:
@@ -16,10 +15,11 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install requests google-auth google-api-python-client
+        run: pip install requests
 
       - name: Run sync
         run: python kindly-weekly-attribute-sync.py
         env:
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           BREVO_API_KEY: ${{ secrets.BREVO_API_KEY }}
+          PLASTIC_CSV_URL: ${{ vars.PLASTIC_CSV_URL }}
